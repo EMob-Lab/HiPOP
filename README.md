@@ -5,7 +5,7 @@ High Performance Optimal Path module
 
 ## Description
 
-HiPOP is the C++ graph library used by [MnMS](https://github.com/EMob-Lab/MnMS.git).
+HiPOP is the C++ graph library used by [MnMS](https://github.com/EMob-Lab/MnMS).
 It is composed of:
 - a C++ core library implementing a graph data-structure and several shortest path search algorithms,
 - a Python wrapper exposing the C++ classes and functions to the Python world.
