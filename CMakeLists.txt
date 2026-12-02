@@ -18,7 +18,8 @@ include(cmake/MainSettings.cmake)
 # 3rd-party dependencies.
 find_package(OpenMP REQUIRED)
 if(HIPOP_WITH_PYTHON)
-    find_package(Python 3.10 REQUIRED COMPONENTS Interpreter Development.Module)
+    # The Python version here must be kept consistent with `requires-python` in `pyproject.toml`.
+    find_package(Python 3.11 REQUIRED COMPONENTS Interpreter Development.Module)
     find_package(nanobind REQUIRED)
 endif()
 

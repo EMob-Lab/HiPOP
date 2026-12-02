@@ -39,7 +39,7 @@ This method requires the following components to be available on your system:
 
 - C++ compiler that supports C++17 and [OpenMP](https://www.openmp.org/)
 - [CMake](https://cmake.org/) ≥ 3.19
-- Python ≥ 3.10
+- Python ≥ 3.11
 
 Then, here is the local build install procedure:
 
