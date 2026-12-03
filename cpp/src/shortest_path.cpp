@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <optional>
 #include <queue>
 #include <set>
@@ -104,6 +105,92 @@ namespace { // Anonymous namespace
         throw std::invalid_argument(
             hipop::StrCat("[removeIntermodalLinkSuffix] No intermodal suffix found in link ID [", linkId, "].")
         );
+    }
+
+
+    /**
+     * Auxiliary class returned by the `deduplicateOriginDestinationPairs(..)` function.
+     *
+     * Each ODGroup contains the indices of the origin-destination pairs that are identical
+     * (i.e. same origin ID, same destination ID, and same parameters). Exactly one of these indices
+     * is denoted as the "master" index, and the other indices, if any, are denoted as "slave" indices.
+     *
+     * If there is no duplicated origin-destination pair, the ODGroup contains only the master index
+     * (i.e. no slave indices).
+     */
+    class ODGroup {
+
+        std::size_t master_;
+        std::vector<std::size_t> slaves_;
+
+    public:
+
+        explicit ODGroup(std::size_t masterIdx) : master_(masterIdx) {}
+
+        void addSlave(std::size_t slave) {
+            slaves_.emplace_back(slave);
+        }
+
+        [[nodiscard]] std::size_t master() const {
+            return master_;
+        }
+
+        [[nodiscard]] const std::vector<std::size_t> &slaves() const {
+            return slaves_;
+        }
+    };
+
+
+    /**
+     * Find the duplicated origin-destination pairs with identical parameters among the given inputs,
+     * and group them together.
+     *
+     * @warning The providers return references: if a lambda is used, its return type must be explicit
+     *          (`-> const T &`), otherwise it returns a temporary copy, resulting in a dangling reference.
+     */
+    std::vector<ODGroup> deduplicateOriginDestinationPairs(
+        const std::vector<std::string> &origins,
+        const std::vector<std::string> &destinations,
+        const std::function<const std::unordered_map<std::string, std::string> &(std::size_t)> &labelToCostFamilyProvider,
+        const std::function<const std::string &(std::size_t)> &costMetricProvider,
+        const std::function<const setstring &(std::size_t)> &accessibleLinkLabelsProvider
+    ) {
+
+        using ODGroupSignature = std::tuple<
+            std::string,                        // Origin
+            std::string,                        // Destination
+            std::map<std::string, std::string>, // Label to cost family
+            std::string,                        // Cost metric
+            std::set<std::string>               // Accessible link labels
+        >;
+
+        std::size_t odPairCount = origins.size();
+        std::map<ODGroupSignature, std::size_t> signatureToGroupIdx;
+        std::vector<ODGroup> result;
+        result.reserve(odPairCount); // Corresponds to the worst case where all origin-destination pairs are distinct.
+
+        for (std::size_t i = 0; i < odPairCount; ++i) {
+
+            const std::unordered_map<std::string, std::string> &labelToCostFamily = labelToCostFamilyProvider(i);
+            const setstring &accessibleLinkLabels = accessibleLinkLabelsProvider(i);
+            ODGroupSignature signature(
+                origins[i],
+                destinations[i],
+                std::map<std::string, std::string>(labelToCostFamily.begin(), labelToCostFamily.end()),
+                costMetricProvider(i),
+                std::set<std::string>(accessibleLinkLabels.begin(), accessibleLinkLabels.end())
+            );
+
+            auto [it, newSignatureEncountered] = signatureToGroupIdx.try_emplace(std::move(signature), result.size());
+            if (newSignatureEncountered) {
+                result.emplace_back(i); // Create a new ODGroup with the current index `i` as master.
+            }
+            else {
+                result[it->second].addSlave(i);
+            }
+        }
+
+        return result;
     }
 
 
@@ -240,81 +327,6 @@ namespace hipop
 
     }
 
-    /**
-     * @brief Find duplicated origin - destination - labelToCostFamily - costMetric to prevent
-     *        computing several times the same shortest paths
-     *
-     * @param origins The vector of origins
-     * @param destinations The vector of destinations
-     * @param labelToCostFamily For each OD, the cost family to use for each link label
-     * @param costMetrics The vector of cost metrics to consider in the shortest path algorithm
-     * @return r The tuple with a vector of unique elements indices
-     *         as first element,  a map of correspondance between non unique index and the unique
-     *         index with the same origin - destination - labelToCostFamily as second element,
-     *         and a map of correspondance between unique index and the number of
-     *         shortest paths to compute for it
-     */
-    std::tuple<std::vector<int>, std::unordered_map<int, int>, std::unordered_map<int, int>> find_duplicates(
-        const std::vector<std::string> &origins,
-        const std::vector<std::string> &destinations,
-        const std::vector<std::unordered_map<std::string, std::string>> &labelToCostFamily,
-        const std::vector<std::string> & costMetrics,
-        const std::vector<int> &kPaths)
-    {
-        int nbODs = origins.size();
-        std::vector<std::string> ODsLabelCosts;
-        for (int i = 0; i < nbODs; ++i)
-        {
-            const std::string &o = origins[i];
-            const std::string &d = destinations[i];
-            const std::string &costMetric = costMetrics[i];
-            const std::unordered_map<std::string, std::string> &currentLabelToCostFamily = labelToCostFamily[i];
-            std::vector<std::pair<std::string, std::string>> vecLabelCosts = std::vector<std::pair<std::string, std::string>>(currentLabelToCostFamily.begin(), currentLabelToCostFamily.end());
-            std::sort(vecLabelCosts.begin(), vecLabelCosts.end(), [](const std::pair<std::string,std::string> &left, const std::pair<std::string,std::string> &right) {
-                return left.first < right.first;
-            });
-
-            std::string ODLabelCosts = StrCat(o, d, costMetric);
-            for (const auto &labelCosts : vecLabelCosts)
-            {
-                StrAppend(ODLabelCosts, "-", labelCosts.first, ":", labelCosts.second);
-            }
-            ODsLabelCosts.emplace_back(std::move(ODLabelCosts));
-        }
-
-        std::set<std::string> s;
-        std::vector<int> uniqueIndices;
-        std::unordered_map<int, int> nbPaths;
-        std::unordered_map<int, int> duplicateIndices;
-        for (std::size_t i = 0; i < ODsLabelCosts.size(); i++)
-        {
-            if (s.insert(ODsLabelCosts[i]).second)
-            {
-                uniqueIndices.push_back(i);
-                if (!kPaths.empty())
-                {
-                    nbPaths[i] = kPaths[i];
-                }
-                else
-                {
-                    nbPaths[i] = 1;
-                }
-
-            } else
-            {
-                 int corresponding_uniqueIdx= find(ODsLabelCosts.begin(), ODsLabelCosts.end(), ODsLabelCosts[i]) - ODsLabelCosts.begin();
-                 duplicateIndices[i] = corresponding_uniqueIdx;
-                 if ((!kPaths.empty()) && (kPaths[i] > nbPaths[corresponding_uniqueIdx]))
-                 {
-                    nbPaths[corresponding_uniqueIdx] = kPaths[i];
-                 }
-            }
-        }
-
-        std::tuple<std::vector<int>, std::unordered_map<int, int>, std::unordered_map<int, int>> r = std::make_tuple(uniqueIndices, duplicateIndices, nbPaths);
-
-        return r;
-    }
 
     /**
      * @brief Batch computation of shortest with openmp using the Dijkstra algorithm
@@ -336,38 +348,47 @@ namespace hipop
         int threadNumber,
         const std::vector<setstring> &accessibleLinkLabels)
     {
+        static const setstring emptyAccessibleLinkLabels;
         omp_set_num_threads(threadNumber);
 
-        int nbPath = origins.size();
-        std::vector<int> emptyV;
-        std::vector<int> uniqueIndices;
-        std::vector<std::string> costMetrics(nbPath, costMetric);
-        std::unordered_map<int, int> duplicateIndices;
-        std::unordered_map<int, int> nbPathsPerOD;
-        tie(uniqueIndices, duplicateIndices, nbPathsPerOD) = find_duplicates(origins, destinations, labelToCostFamily, costMetrics, emptyV);
-
-        std::vector<std::optional<PathCost>> res(nbPath);
+        std::vector<std::optional<PathCost>> res(origins.size());
+        std::vector<ODGroup> odGroups = deduplicateOriginDestinationPairs(
+            origins,
+            destinations,
+            [&labelToCostFamily](std::size_t i) -> const std::unordered_map<std::string, std::string> & {
+                return labelToCostFamily[i];
+            },
+            [&costMetric](std::size_t) -> const std::string & {
+                return costMetric;
+            },
+            [&accessibleLinkLabels](std::size_t i) -> const setstring & {
+                return accessibleLinkLabels.empty() ? emptyAccessibleLinkLabels : accessibleLinkLabels[i];
+            }
+        );
 
         // FIXME MSVC is still stuck to OpenMP 2.0, which requires **signed** loop variables for parallel for.
-        std::int64_t nbUniqueIndices = uniqueIndices.size();
+        std::int64_t nbODGroups = odGroups.size();
 
         #pragma omp parallel for shared(res, accessibleLinkLabels, labelToCostFamily) schedule(dynamic)
-        for (std::int64_t i = 0; i < nbUniqueIndices; i++)
-        {
-            int uniqueIdx = uniqueIndices[i];
-            if (accessibleLinkLabels.empty())
-            {
-                res[uniqueIdx] = dijkstra(G, origins[uniqueIdx], destinations[uniqueIdx], costMetric, labelToCostFamily[uniqueIdx], {});
-            }
-            else
-            {
-                res[uniqueIdx] = dijkstra(G, origins[uniqueIdx], destinations[uniqueIdx], costMetric, labelToCostFamily[uniqueIdx], accessibleLinkLabels[uniqueIdx]);
-            }
-        }
+        for (std::int64_t i = 0; i < nbODGroups; i++) {
 
-        for (const auto& elem : duplicateIndices)
-        {
-            res[elem.first] = res[elem.second];
+            const ODGroup &odGroup = odGroups[i];
+            std::size_t master = odGroup.master();
+
+            std::optional<PathCost> currentResult = dijkstra(
+                G,
+                origins[master],
+                destinations[master],
+                costMetric,
+                labelToCostFamily[master],
+                accessibleLinkLabels.empty() ? emptyAccessibleLinkLabels : accessibleLinkLabels[master]
+            );
+
+            // Copy the result obtained for master to all other identical O/D pairs...
+            for (std::size_t slave : odGroup.slaves()) {
+                res[slave] = currentResult;
+            }
+            res[master] = std::move(currentResult); // ... and move the current result to master slot.
         }
 
         return res;
@@ -433,37 +454,47 @@ namespace hipop
         int threadNumber,
         const std::vector<setstring> &accessibleLinkLabels)
     {
+        static const setstring emptyAccessibleLinkLabels;
         omp_set_num_threads(threadNumber);
 
-        std::vector<int> emptyV;
-        std::vector<int> uniqueIndices;
-        std::unordered_map<int, int> duplicateIndices;
-        std::unordered_map<int, int> nbPathsPerOD;
-        tie(uniqueIndices, duplicateIndices, nbPathsPerOD) = find_duplicates(origins, destinations, labelToCostFamily, costMetrics, emptyV);
-
-        int nbPath = origins.size();
-        std::vector<std::optional<PathCost>> res(nbPath);
+        std::vector<std::optional<PathCost>> res(origins.size());
+        std::vector<ODGroup> odGroups = deduplicateOriginDestinationPairs(
+            origins,
+            destinations,
+            [&labelToCostFamily](std::size_t i) -> const std::unordered_map<std::string, std::string> & {
+                return labelToCostFamily[i];
+            },
+            [&costMetrics](std::size_t i) -> const std::string & {
+                return costMetrics[i];
+            },
+            [&accessibleLinkLabels](std::size_t i) -> const setstring & {
+                return accessibleLinkLabels.empty() ? emptyAccessibleLinkLabels : accessibleLinkLabels[i];
+            }
+        );
 
         // FIXME MSVC is still stuck to OpenMP 2.0, which requires **signed** loop variables for parallel for.
-        std::int64_t nbUniqueIndices = uniqueIndices.size();
+        std::int64_t nbODGroups = odGroups.size();
 
         #pragma omp parallel for shared(res, accessibleLinkLabels, labelToCostFamily) schedule(dynamic)
-        for (std::int64_t i = 0; i < nbUniqueIndices; i++)
-        {
-            int uniqueIdx = uniqueIndices[i];
-            if (accessibleLinkLabels.empty())
-            {
-                res[uniqueIdx] = dijkstra(G, origins[uniqueIdx], destinations[uniqueIdx], costMetrics[uniqueIdx], labelToCostFamily[uniqueIdx], {});
-            }
-            else
-            {
-                res[uniqueIdx] = dijkstra(G, origins[uniqueIdx], destinations[uniqueIdx], costMetrics[uniqueIdx], labelToCostFamily[uniqueIdx], accessibleLinkLabels[uniqueIdx]);
-            }
-        }
+        for (std::int64_t i = 0; i < nbODGroups; i++) {
 
-        for (const auto& elem : duplicateIndices)
-        {
-            res[elem.first] = res[elem.second];
+            const ODGroup &odGroup = odGroups[i];
+            std::size_t master = odGroup.master();
+
+            std::optional<PathCost> currentResult = dijkstra(
+                G,
+                origins[master],
+                destinations[master],
+                costMetrics[master],
+                labelToCostFamily[master],
+                accessibleLinkLabels.empty() ? emptyAccessibleLinkLabels : accessibleLinkLabels[master]
+            );
+
+            // Copy the result obtained for master to all other identical O/D pairs...
+            for (std::size_t slave : odGroup.slaves()) {
+                res[slave] = currentResult;
+            }
+            res[master] = std::move(currentResult); // ... and move the current result to master slot.
         }
 
         return res;
@@ -881,52 +912,69 @@ namespace hipop
         const std::vector<int> &kPaths,
         int threadNumber)
     {
+        static const setstring emptyAccessibleLinkLabels;
         omp_set_num_threads(threadNumber);
 
-        std::size_t nbODs = origins.size();
-        std::vector<std::vector<PathCost>> res(nbODs);
-
-        std::vector<int> uniqueIndices;
-        std::unordered_map<int, int> duplicateIndices;
-        std::unordered_map<int, int> nbPaths;
-        std::vector<std::string> costMetrics(nbODs, costMetric);
-        tie(uniqueIndices, duplicateIndices, nbPaths) = find_duplicates(origins, destinations, labelToCostFamily, costMetrics, kPaths);
+        std::vector<std::vector<PathCost>> res(origins.size());
+        std::vector<ODGroup> odGroups = deduplicateOriginDestinationPairs(
+            origins,
+            destinations,
+            [&labelToCostFamily](std::size_t i) -> const std::unordered_map<std::string, std::string> & {
+                return labelToCostFamily[i];
+            },
+            [&costMetric](std::size_t) -> const std::string & {
+                return costMetric;
+            },
+            [&accessibleLinkLabels](std::size_t i) -> const setstring & {
+                return accessibleLinkLabels.empty() ? emptyAccessibleLinkLabels : accessibleLinkLabels[i];
+            }
+        );
 
         // FIXME MSVC is still stuck to OpenMP 2.0, which requires **signed** loop variables for parallel for.
-        std::int64_t nbUniqueIndices = uniqueIndices.size();
+        std::int64_t nbODGroups = odGroups.size();
 
         #pragma omp parallel for shared(res, accessibleLinkLabels, G, labelToCostFamily, origins, destinations, kPaths)
-        for (std::int64_t i = 0; i < nbUniqueIndices; ++i) {
-            int uniqueIdx = uniqueIndices[i];
-            if (accessibleLinkLabels.empty())
-            {
-                res[uniqueIdx] = KShortestPath(G, origins[uniqueIdx], destinations[uniqueIdx], costMetric, {}, labelToCostFamily[uniqueIdx], maxDiffCost, maxDistInCommon, costMultiplier, maxRetry, nbPaths[uniqueIdx], false);
-            }
-            else
-            {
-                res[uniqueIdx] = KShortestPath(G, origins[uniqueIdx], destinations[uniqueIdx], costMetric, accessibleLinkLabels[uniqueIdx], labelToCostFamily[uniqueIdx], maxDiffCost, maxDistInCommon, costMultiplier, maxRetry, nbPaths[uniqueIdx], false);
-            }
-        }
+        for (std::int64_t i = 0; i < nbODGroups; i++) {
 
-        // Set shortest paths of duplicates
-        for (const auto& elem : duplicateIndices)
-        {
-            res[elem.first] = res[elem.second];
-        }
+            const ODGroup &odGroup = odGroups[i];
+            std::size_t master = odGroup.master();
 
-        // Keep only the proper number of paths for each OD
-        for (std::size_t i = 0; i < nbODs; ++i)
-        {
-            std::size_t k = kPaths[i];
-            std::vector<PathCost> res_paths = res[i];
-            if (res_paths.size() > k)
-            {
-                std::sort(res_paths.begin(), res_paths.end(), [](const PathCost &a, const PathCost &b) {
-                    return a.second < b.second;
-                });
-                std::vector<PathCost> res_k_best_paths(res_paths.begin(), res_paths.begin() + k);
-                res[i] = res_k_best_paths;
+            // The k-path parameter is not considered during O/D deduplication,
+            // thus members of the current O/D group may have different k-path values.
+            // -> `KShortestPath(..)` is called with maximum k-path value encountered in the current group,
+            // and the resulting vector of paths is then truncated to honor the k-path parameter
+            // of each member of the group.
+            int maxKPathForGroup = kPaths[master];
+            for (std::size_t slave : odGroup.slaves()) {
+                maxKPathForGroup = std::max(maxKPathForGroup, kPaths[slave]);
             }
+
+            std::vector<PathCost> currentResult = KShortestPath(
+                G,
+                origins[master],
+                destinations[master],
+                costMetric,
+                accessibleLinkLabels.empty() ? emptyAccessibleLinkLabels : accessibleLinkLabels[master],
+                labelToCostFamily[master],
+                maxDiffCost,
+                maxDistInCommon,
+                costMultiplier,
+                maxRetry,
+                maxKPathForGroup,
+                false
+            );
+
+            // Copy the result obtained for master to all other identical O/D pairs,
+            // keeping the proper number of paths for each (i.e. we ensure that
+            // the number of paths returned for each O/D pair is <= the k-path parameter of that pair)...
+            int nbPathFound = static_cast<int>(currentResult.size());
+            for (std::size_t slave : odGroup.slaves()) {
+                res[slave].assign(currentResult.begin(), currentResult.begin() + std::min(nbPathFound, kPaths[slave]));
+            }
+            if (kPaths[master] < nbPathFound) { // ... and keep the proper number of paths for master as well.
+                currentResult.erase(currentResult.begin() + kPaths[master], currentResult.end());
+            }
+            res[master] = std::move(currentResult);
         }
 
         return res;
@@ -1208,99 +1256,123 @@ namespace hipop
             destinationsTwin.emplace_back(StrCat(destination, IntermodalNodeSuffix::TRIPLE));
         }
 
-        // Launch dijkstra algo for each OD in parallel
+        static const setstring emptyAccessibleLinkLabels;
         omp_set_num_threads(threadNumber);
 
-        std::size_t nbOD = origins.size();
-        std::vector<std::vector<PathCost>> res(nbOD);
-
-        std::vector<int> uniqueIndices;
-        std::unordered_map<int, int> duplicateIndices;
-        std::unordered_map<int, int> nbPaths;
-        std::vector<std::string> costMetrics(nbOD, costMetric);
-        tie(uniqueIndices, duplicateIndices, nbPaths) = find_duplicates(origins, destinations, labelToCostFamily, costMetrics, kPaths);
+        std::vector<std::vector<PathCost>> res(origins.size());
+        std::vector<ODGroup> odGroups = deduplicateOriginDestinationPairs(
+            origins,
+            destinations,
+            [&labelToCostFamily](std::size_t i) -> const std::unordered_map<std::string, std::string> & {
+                return labelToCostFamily[i];
+            },
+            [&costMetric](std::size_t) -> const std::string & {
+                return costMetric;
+            },
+            [&accessibleLinkLabels](std::size_t i) -> const setstring & {
+                return accessibleLinkLabels.empty() ? emptyAccessibleLinkLabels : accessibleLinkLabels[i];
+            }
+        );
 
         // FIXME MSVC is still stuck to OpenMP 2.0, which requires **signed** loop variables for parallel for.
-        std::int64_t nbUniqueIndices = uniqueIndices.size();
+        std::int64_t nbODGroups = odGroups.size();
 
         #pragma omp parallel for shared(res, accessibleLinkLabels, labelToCostFamily, originsTwin, destinationsTwin, kPaths, doubledG1, doubledG2)
-        for (std::int64_t i = 0; i < nbUniqueIndices; i++)
-        {
-            int idx = uniqueIndices[i];
-            std::vector<PathCost> resPath1;
-            std::vector<PathCost> resPath2;
+        for (std::int64_t i = 0; i < nbODGroups; i++) {
 
-            if (accessibleLinkLabels.empty())
-            {
-                // Look for shortest paths on G1
-                resPath1 = KShortestPath(doubledG1, originsTwin[idx], destinationsTwin[idx], costMetric, {}, labelToCostFamily[idx], maxDiffCost, maxDistInCommon, costMultiplier, maxRetry, nbPaths[idx], true);
-                // Look for shortest paths on G2
-                resPath2 = KShortestPath(doubledG2, originsTwin[idx], destinationsTwin[idx], costMetric, {}, labelToCostFamily[idx], maxDiffCost, maxDistInCommon, costMultiplier, maxRetry, nbPaths[idx], true);
+            const ODGroup &odGroup = odGroups[i];
+            std::size_t master = odGroup.master();
+
+            // The k-path parameter is not considered during O/D deduplication,
+            // thus members of the current O/D group may have different k-path values.
+            // -> `KShortestPath(..)` is called with maximum k-path value encountered in the current group,
+            // and the resulting vector of paths is then truncated to honor the k-path parameter
+            // of each member of the group.
+            int maxKPathForGroup = kPaths[master];
+            for (std::size_t slave : odGroup.slaves()) {
+                maxKPathForGroup = std::max(maxKPathForGroup, kPaths[slave]);
             }
-            else
-            {
-                resPath1 = KShortestPath(doubledG1, originsTwin[idx], destinationsTwin[idx], costMetric, accessibleLinkLabels[idx], labelToCostFamily[idx], maxDiffCost, maxDistInCommon, costMultiplier, maxRetry, nbPaths[idx], true);
-                resPath2 = KShortestPath(doubledG2, originsTwin[idx], destinationsTwin[idx], costMetric, accessibleLinkLabels[idx], labelToCostFamily[idx], maxDiffCost, maxDistInCommon, costMultiplier, maxRetry, nbPaths[idx], true);
-            }
+
+            // Look for shortest paths on G1
+            std::vector<PathCost> resPath1 = KShortestPath(
+                doubledG1,
+                originsTwin[master],
+                destinationsTwin[master],
+                costMetric,
+                accessibleLinkLabels.empty() ? emptyAccessibleLinkLabels : accessibleLinkLabels[master],
+                labelToCostFamily[master],
+                maxDiffCost,
+                maxDistInCommon,
+                costMultiplier,
+                maxRetry,
+                maxKPathForGroup,
+                true
+            );
+
+            // Look for shortest paths on G2
+            std::vector<PathCost> resPath2 = KShortestPath(
+                doubledG2,
+                originsTwin[master],
+                destinationsTwin[master],
+                costMetric,
+                accessibleLinkLabels.empty() ? emptyAccessibleLinkLabels : accessibleLinkLabels[master],
+                labelToCostFamily[master],
+                maxDiffCost,
+                maxDistInCommon,
+                costMultiplier,
+                maxRetry,
+                maxKPathForGroup,
+                true
+            );
 
             // Merge the shortest paths from G1 and G2 + transfer them as path instances of the original graph.
-            std::vector<PathCost> resPathAll;
-            resPathAll.reserve(resPath1.size() + resPath2.size());
-            for (const PathCost &path : resPath1) {
-                resPathAll.emplace_back(decodeIntermodalPath(G, path.first), path.second);
-            }
-            for (const PathCost &path : resPath2) {
-                OrientedGraphPath decodedPath = decodeIntermodalPath(G, path.first);
+            std::vector<PathCost> currentResult;
+            currentResult.reserve(resPath1.size() + resPath2.size());
+            auto candidate1 = resPath1.begin();
+            auto candidate2 = resPath2.begin();
+            while (candidate1 != resPath1.end() || candidate2 != resPath2.end()) {
+
+                // Select the best candidate among the two lists of paths (just comparing the current heads
+                // of the two lists, so that the selection order within each list is preserved).
+                bool candidate1IsBetter =
+                    candidate1 != resPath1.end() &&
+                    (candidate2 == resPath2.end() || candidate1->second <= candidate2->second);
+                OrientedGraphPath decodedPath = decodeIntermodalPath(G, candidate1IsBetter ? candidate1->first : candidate2->first);
+                double decodedPathCost = candidate1IsBetter ? candidate1->second : candidate2->second;
+
+                // Go to the next candidate in the list of paths from which the best candidate has been picked.
+                if (candidate1IsBetter) {
+                    ++candidate1;
+                }
+                else {
+                    ++candidate2;
+                }
 
                 // Warning: there might be duplicated paths (1 found from G1, the other from G2),
-                bool isNonDuplicated = std::all_of(resPathAll.begin(), resPathAll.begin() + resPath1.size(),
+                bool isNonDuplicated = std::all_of(currentResult.begin(), currentResult.end(),
                     [&decodedPath](const PathCost &p) {
                         return p.first != decodedPath;
                     }
                 );
                 if (isNonDuplicated) {
-                    resPathAll.emplace_back(std::move(decodedPath), path.second);
+                    currentResult.emplace_back(std::move(decodedPath), decodedPathCost);
                 }
             }
 
-            // Keep the k best paths found
-            std::sort(resPathAll.begin(), resPathAll.end(), [](const PathCost &a, const PathCost &b) {
-                return a.second < b.second;
-            });
-            std::size_t currentNbPaths = nbPaths[idx];
-            if (resPathAll.size() >= currentNbPaths)
-            {
-                std::vector<PathCost> resPath(resPathAll.begin(), resPathAll.begin() + currentNbPaths);
-                res[idx] = resPath;
+            // Copy the result obtained for master to all other identical O/D pairs,
+            // keeping the proper number of paths for each (i.e. we ensure that
+            // the number of paths returned for each O/D pair is <= the k-path parameter of that pair)...
+            int nbPathFound = static_cast<int>(currentResult.size());
+            for (std::size_t slave : odGroup.slaves()) {
+                res[slave].assign(currentResult.begin(), currentResult.begin() + std::min(nbPathFound, kPaths[slave]));
             }
-            else
-            {
-                res[idx] = resPathAll;
+            if (kPaths[master] < nbPathFound) { // ... and keep the proper number of paths for master as well.
+                currentResult.erase(currentResult.begin() + kPaths[master], currentResult.end());
             }
+            res[master] = std::move(currentResult);
         }
 
-      // Set shortest paths of duplicates
-      for (const auto& elem : duplicateIndices)
-      {
-          res[elem.first] = res[elem.second];
-      }
-
-      // Keep only the proper number of paths for each OD
-      for (std::size_t i = 0; i < nbOD; ++i)
-      {
-          std::size_t k = kPaths[i];
-          std::vector<PathCost> res_paths = res[i];
-          if (res_paths.size() > k)
-          {
-              std::sort(res_paths.begin(), res_paths.end(), [](const PathCost &a, const PathCost &b) {
-                return a.second < b.second;
-              });
-              std::vector<PathCost> res_k_best_paths(res_paths.begin(), res_paths.begin() + k);
-              res[i] = res_k_best_paths;
-          }
-      }
-
-      return res;
+        return res;
     }
 
 } // namespace hipop

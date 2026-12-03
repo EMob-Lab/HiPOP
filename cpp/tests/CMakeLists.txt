@@ -8,6 +8,7 @@ set(Tests
     testDijkstraSingleSource.cpp
     testKShortestPath.cpp
     testManhattan.cpp
+    testODPairDeduplication.cpp
     testparallelKShortestPath.cpp
     testStringUtil.cpp
     testYenKShortestPath.cpp
