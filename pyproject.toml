@@ -3,7 +3,11 @@ name = "HiPOP"
 dynamic = ["version"] # Version number is defined in file VERSION.txt.
 description = "High Performance Optimal Path module"
 readme = "README.md"
-requires-python = ">= 3.10"
+requires-python = ">= 3.11" # Oldest supported Python version. Must be kept consistent with:
+# - the Python project classifiers (below, in the same file),
+# - the required Python version in the main CMakeLists.txt,
+# - the Python version used by the runners in the ci.yaml workflow,
+# - the minimal Python version mentioned in DEVELOPMENT.md and in the main README.md.
 license = "LGPL-3.0-only"
 license-files = ["LICENSE"]
 maintainers = [
@@ -25,11 +29,11 @@ classifiers = [
     "Programming Language :: C++",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
-    "Programming Language :: Python :: 3.10", # Oldest supported version (must be kept consistent with `ci.yaml`).
-    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.11", # Oldest supported version (must be kept consistent with `requires-python`).
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
-    "Programming Language :: Python :: 3.14", # Most recent supported version (must be kept consistent with `ci.yaml`).
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15", # Most recent supported version (must be kept consistent with `ci.yaml`).
     "Topic :: Scientific/Engineering",
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
